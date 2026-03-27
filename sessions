@@ -1,0 +1,266 @@
+#!/bin/bash
+# sessions - seamless persistent terminal sessions
+# https://github.com/ammarmahmood/sessions
+#
+# Every terminal you open gets auto-persisted via tmux.
+# SSH in from anywhere and pick up where you left off.
+
+VERSION="1.0.0"
+BOLD='\033[1m'
+DIM='\033[2m'
+CYAN='\033[36m'
+GREEN='\033[32m'
+YELLOW='\033[33m'
+RED='\033[31m'
+RESET='\033[0m'
+
+usage() {
+    echo -e "${BOLD}sessions${RESET} v${VERSION} - persistent terminal sessions"
+    echo ""
+    echo -e "  ${GREEN}sessions${RESET}              List all sessions with preview"
+    echo -e "  ${GREEN}sessions <number>${RESET}     Attach to session by number"
+    echo -e "  ${GREEN}sessions new [name]${RESET}   Create a new session"
+    echo -e "  ${GREEN}sessions peek <n>${RESET}     Preview last 50 lines of a session"
+    echo -e "  ${GREEN}sessions kill <n>${RESET}     Kill a session"
+    echo -e "  ${GREEN}sessions killall${RESET}      Kill all sessions"
+    echo -e "  ${GREEN}sessions json${RESET}         List sessions as JSON (for integrations)"
+    echo -e "  ${GREEN}sessions setup${RESET}        Add auto-session to your shell"
+    echo -e "  ${GREEN}sessions uninstall${RESET}    Remove auto-session from your shell"
+    echo ""
+}
+
+list_sessions() {
+    local sessions
+    sessions=$(tmux list-sessions -F "#{session_name}|#{session_created}|#{session_windows}|#{session_attached}" 2>/dev/null)
+
+    if [ -z "$sessions" ]; then
+        echo -e "${DIM}No active sessions.${RESET}"
+        echo -e "Open a new terminal or run ${GREEN}sessions new${RESET} to create one."
+        return
+    fi
+
+    echo -e "${BOLD}Active Terminal Sessions${RESET}"
+    echo -e "${DIM}────────────────────────────────────────────────────${RESET}"
+    echo ""
+
+    local i=1
+    while IFS='|' read -r name created windows attached; do
+        local time_str
+        time_str=$(date -r "$created" "+%b %d %H:%M" 2>/dev/null || date -d "@$created" "+%b %d %H:%M" 2>/dev/null || echo "unknown")
+
+        local running
+        running=$(tmux list-panes -t "$name" -F "#{pane_current_command}" 2>/dev/null | head -1)
+
+        local cwd
+        cwd=$(tmux list-panes -t "$name" -F "#{pane_current_path}" 2>/dev/null | head -1)
+        cwd=${cwd/#$HOME/\~}
+
+        local preview
+        preview=$(tmux capture-pane -t "$name" -p 2>/dev/null | grep -v '^$' | tail -3)
+
+        local status
+        if [ "$attached" -gt 0 ]; then
+            status="${GREEN}● attached${RESET}"
+        else
+            status="${YELLOW}○ detached${RESET}"
+        fi
+
+        echo -e "  ${BOLD}${CYAN}[$i]${RESET} ${BOLD}$name${RESET}  $status"
+        echo -e "      ${DIM}$cwd  |  $running  |  $time_str${RESET}"
+
+        if [ -n "$preview" ]; then
+            echo -e "      ${DIM}┌──────────────────────────────────────${RESET}"
+            while IFS= read -r line; do
+                echo -e "      ${DIM}│ ${line:0:60}${RESET}"
+            done <<< "$preview"
+            echo -e "      ${DIM}└──────────────────────────────────────${RESET}"
+        fi
+        echo ""
+        i=$((i + 1))
+    done <<< "$sessions"
+
+    echo -e "${DIM}Run ${RESET}${GREEN}sessions <number>${RESET}${DIM} to attach, ${RESET}${GREEN}sessions peek <number>${RESET}${DIM} for full preview${RESET}"
+}
+
+# JSON output for integrations (e.g., issh app)
+json_sessions() {
+    local sessions
+    sessions=$(tmux list-sessions -F "#{session_name}|#{session_created}|#{session_windows}|#{session_attached}" 2>/dev/null)
+
+    if [ -z "$sessions" ]; then
+        echo "[]"
+        return
+    fi
+
+    local first=true
+    echo "["
+    while IFS='|' read -r name created windows attached; do
+        local running
+        running=$(tmux list-panes -t "$name" -F "#{pane_current_command}" 2>/dev/null | head -1)
+
+        local cwd
+        cwd=$(tmux list-panes -t "$name" -F "#{pane_current_path}" 2>/dev/null | head -1)
+
+        local preview
+        preview=$(tmux capture-pane -t "$name" -p 2>/dev/null | grep -v '^$' | tail -5 | sed 's/"/\\"/g' | tr '\n' '\\' | sed 's/\\/\\n/g' | sed 's/\\n$//')
+
+        local is_attached="false"
+        [ "$attached" -gt 0 ] && is_attached="true"
+
+        if [ "$first" = true ]; then
+            first=false
+        else
+            echo ","
+        fi
+
+        printf '  {"name":"%s","created":%s,"windows":%s,"attached":%s,"command":"%s","cwd":"%s","preview":"%s"}' \
+            "$name" "$created" "$windows" "$is_attached" "$running" "$cwd" "$preview"
+    done <<< "$sessions"
+    echo ""
+    echo "]"
+}
+
+get_session_name_by_index() {
+    tmux list-sessions -F "#{session_name}" 2>/dev/null | sed -n "${1}p"
+}
+
+attach_session() {
+    local name
+    name=$(get_session_name_by_index "$1")
+
+    if [ -z "$name" ]; then
+        echo -e "${RED}Session $1 not found.${RESET}"
+        return 1
+    fi
+
+    tmux set-option -t "$name" destroy-unattached off 2>/dev/null
+    echo -e "${DIM}Attaching to ${BOLD}$name${RESET}${DIM}... (detach: Ctrl+B then D)${RESET}"
+    tmux attach-session -t "$name"
+}
+
+peek_session() {
+    local name
+    name=$(get_session_name_by_index "$1")
+
+    if [ -z "$name" ]; then
+        echo -e "${RED}Session $1 not found.${RESET}"
+        return 1
+    fi
+
+    echo -e "${BOLD}Last 50 lines of ${CYAN}$name${RESET}${BOLD}:${RESET}"
+    echo -e "${DIM}────────────────────────────────────────────────────${RESET}"
+    tmux capture-pane -t "$name" -p -S -50 2>/dev/null
+    echo -e "${DIM}────────────────────────────────────────────────────${RESET}"
+}
+
+new_session() {
+    local name
+    if [ -n "$1" ]; then
+        name="$1"
+    else
+        local n=1
+        while tmux has-session -t "term$n" 2>/dev/null; do n=$((n + 1)); done
+        name="term$n"
+    fi
+
+    tmux new-session -d -s "$name" 2>/dev/null
+    echo -e "${GREEN}Created session ${BOLD}$name${RESET}"
+    tmux attach-session -t "$name"
+}
+
+kill_session() {
+    local name
+    name=$(get_session_name_by_index "$1")
+
+    if [ -z "$name" ]; then
+        echo -e "${RED}Session $1 not found.${RESET}"
+        return 1
+    fi
+
+    tmux kill-session -t "$name" 2>/dev/null
+    echo -e "${DIM}Killed session ${BOLD}$name${RESET}"
+}
+
+kill_all() {
+    echo -n "Kill all sessions? [y/N] "
+    read -r confirm
+    if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
+        tmux kill-server 2>/dev/null
+        echo -e "${DIM}All sessions killed.${RESET}"
+    fi
+}
+
+setup_shell() {
+    local shell_rc
+    if [ -n "$ZSH_VERSION" ] || [ "$SHELL" = */zsh ]; then
+        shell_rc="$HOME/.zshrc"
+    else
+        shell_rc="$HOME/.bashrc"
+    fi
+
+    local marker="# sessions: auto-persistent terminals"
+
+    if grep -q "$marker" "$shell_rc" 2>/dev/null; then
+        echo -e "${YELLOW}Already set up in $shell_rc${RESET}"
+        return
+    fi
+
+    cat >> "$shell_rc" << 'HOOK'
+
+# sessions: auto-persistent terminals
+# Every new GUI terminal auto-joins a tmux session
+if command -v tmux &>/dev/null && [ -z "$TMUX" ] && [ -n "$TERM_PROGRAM" ]; then
+    n=1
+    while tmux has-session -t "term$n" 2>/dev/null; do n=$((n + 1)); done
+    tmux new-session -d -s "term$n" 2>/dev/null
+    tmux set-option -t "term$n" destroy-unattached on 2>/dev/null
+    tmux attach-session -t "term$n"
+fi
+HOOK
+
+    echo -e "${GREEN}Auto-sessions added to $shell_rc${RESET}"
+    echo -e "${DIM}New terminal windows will now auto-persist. Restart your terminal.${RESET}"
+}
+
+uninstall_shell() {
+    local shell_rc
+    if [ -n "$ZSH_VERSION" ] || [ "$SHELL" = */zsh ]; then
+        shell_rc="$HOME/.zshrc"
+    else
+        shell_rc="$HOME/.bashrc"
+    fi
+
+    if ! grep -q "# sessions: auto-persistent terminals" "$shell_rc" 2>/dev/null; then
+        echo -e "${DIM}Nothing to remove.${RESET}"
+        return
+    fi
+
+    sed -i.bak '/# sessions: auto-persistent terminals/,/^fi$/d' "$shell_rc" 2>/dev/null ||
+    sed -i '' '/# sessions: auto-persistent terminals/,/^fi$/d' "$shell_rc" 2>/dev/null
+
+    echo -e "${GREEN}Removed auto-sessions from $shell_rc${RESET}"
+}
+
+# Main
+case "${1:-}" in
+    ""|"ls"|"list")     list_sessions ;;
+    "new"|"create")     new_session "$2" ;;
+    "kill")
+        if [ "$2" = "all" ]; then kill_all
+        elif [ -n "$2" ]; then kill_session "$2"
+        else echo "Usage: sessions kill <number>"; fi ;;
+    "killall")          kill_all ;;
+    "peek"|"preview")   [ -n "$2" ] && peek_session "$2" || echo "Usage: sessions peek <number>" ;;
+    "json")             json_sessions ;;
+    "setup")            setup_shell ;;
+    "uninstall")        uninstall_shell ;;
+    "version"|"-v")     echo "sessions v${VERSION}" ;;
+    "help"|"--help"|"-h") usage ;;
+    [0-9]*)             attach_session "$1" ;;
+    *)
+        if tmux has-session -t "$1" 2>/dev/null; then
+            tmux attach-session -t "$1"
+        else
+            new_session "$1"
+        fi ;;
+esac
